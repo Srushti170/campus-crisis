@@ -3,6 +3,7 @@ import argparse
 import math
 import os
 import random
+import re
 from array import array
 from pathlib import Path
 
@@ -11,7 +12,6 @@ parser.add_argument('--smoke-test', action='store_true', help='Render 120 frames
 parser.add_argument('--screenshot', type=str, help='Save a frame and exit')
 parser.add_argument('--preview-game', action='store_true', help='Open directly into a mission for visual review')
 parser.add_argument('--state', type=str, help='Start on a given menu screen (menu/briefing/role_select/howto) for visual review')
-parser.add_argument('--panel-tab', type=str, help='Open the Mission Control panel on a given tab (status/tactics/log)')
 args = parser.parse_args()
 HEADLESS = bool(args.smoke_test or args.screenshot)
 if HEADLESS:
@@ -23,9 +23,9 @@ else:
     os.environ.setdefault('SDL_WINDOWS_DPI_AWARENESS', 'permonitorv2')
     os.environ.setdefault('SDL_RENDER_SCALE_QUALITY', 'linear')
 import pygame
-from world import Game, TILE, COLS, ROWS, BUILDINGS, SAFE, SAFE_GATE, LANDMARKS, center
+from world import Game, TILE, COLS, ROWS, BUILDINGS, SAFE, SAFE_GATE, LANDMARKS, AMMO_PICKUP, center
 from fog import CloudFog
-from sprites import build_character_sprites
+from sprites import build_character_sprites, character_portrait
 from adaptive import recommend, report
 from campaign import load_progress, record_completion, reset_progress
 
@@ -51,13 +51,11 @@ screen_state, difficulty = 'menu', 'Normal'
 adaptive_plan = recommend()
 adaptive_data = report()
 menu_buttons = {}
-active_panel_tab = 'status'   # Mission Control tabs: status / tactics / log
-PANEL_TABS = {}               # clickable tab-strip rects, re-registered each frame
 TOASTS = []                   # map toasts: newest first, max 3 visible
 CRITICAL_ACTORS = set()       # teammates whose critical toast is alive
-LAST_TARGETS = {}             # zombie name -> last lock-on target (transition trigger)
-STUDENT_LOCATED_SEEN = False
-SEEN_PICKUPS = set()
+HUNTED_ALERTED = set()        # people whose 'being hunted' alert is up
+FUEL_ALERTED = False          # 'students safe, fuel still needed' alert is up
+LOCATED_SEEN, SAFE_SEEN, SEEN_PICKUPS = set(), set(), set()
 last_log_message = ''
 audio_muted = False
 campaign_notice = ''
@@ -67,8 +65,6 @@ if args.preview_game:
     screen_state = 'game'
 if args.state:
     screen_state = args.state
-if args.panel_tab:
-    active_panel_tab = args.panel_tab
 ASSET_ROOT = Path(__file__).parent / 'assets' / 'kenney-top-down-shooter'
 REALISTIC_MAP_PATH = Path(__file__).parent / 'assets' / 'generated' / 'campus-game-map-v4.png'
 
@@ -100,9 +96,9 @@ def play_sound(name):
 
 def clear_mission_trackers():
     """Toast/transition trackers are per-mission state."""
-    global TOASTS, CRITICAL_ACTORS, LAST_TARGETS, STUDENT_LOCATED_SEEN, SEEN_PICKUPS
-    TOASTS, CRITICAL_ACTORS, LAST_TARGETS = [], set(), {}
-    STUDENT_LOCATED_SEEN, SEEN_PICKUPS = False, set()
+    global TOASTS, CRITICAL_ACTORS, HUNTED_ALERTED, LOCATED_SEEN, SAFE_SEEN, SEEN_PICKUPS, FUEL_ALERTED
+    TOASTS, CRITICAL_ACTORS, HUNTED_ALERTED, FUEL_ALERTED = [], set(), set(), False
+    LOCATED_SEEN, SAFE_SEEN, SEEN_PICKUPS = set(), set(), set()
 
 
 def start_campaign_mission():
@@ -276,12 +272,19 @@ def draw_divider(y, x=946, width=228):
 
 
 # ---------------------------------------------------------------------------
-# Map toasts: urgent events appear just under the map's top edge, so the panel
-# never has to carry transient alarms. Max 3 visible, newest on top.
+# Map alerts: small one-line messages in the map's top-left corner, so they never
+# hide the action. One message per person in danger (not one per zombie), and
+# students found close together share one message. Max 3 visible, newest on
+# top; danger messages stay until the danger is over, others fade after 4 s.
 # ---------------------------------------------------------------------------
-def spawn_toast(message, color, persist=False, key=None, sound='radio'):
+ALERT_H, ALERT_GAP, ALERT_MAX_W = 22, 4, 260
+ALERT_COLORS = {'danger': (238, 88, 80), 'critical': (240, 120, 100), 'good': (100, 231, 174),
+                'medkit': (226, 86, 80), 'ammo': (234, 180, 69), 'fuel': (80, 166, 220)}
+
+
+def spawn_toast(title, kind, persist=False, key=None, sound='radio'):
     global TOASTS
-    TOASTS.insert(0, {'text': message, 'color': color, 'born': pygame.time.get_ticks(),
+    TOASTS.insert(0, {'title': title, 'kind': kind, 'born': pygame.time.get_ticks(),
                       'persist': persist, 'key': key})
     while len(TOASTS) > 3:  # evict the oldest transient; never evict a persistent alert
         for i, toast in enumerate(TOASTS):
@@ -298,41 +301,90 @@ def drop_toast(key):
     TOASTS = [toast for toast in TOASTS if toast['key'] != key]
 
 
+def find_toast(key):
+    return next((toast for toast in TOASTS if toast['key'] == key), None)
+
+
+def located_title(names):
+    numbers = [name.split('-')[-1] for name in names]
+    if len(numbers) == 1:
+        return f'Student {numbers[0]} located'
+    if len(numbers) == 2:
+        return f'Students {numbers[0]} & {numbers[1]} located'
+    return f'{len(numbers)} students located'
+
+
 def update_toasts():
-    """Spawn toasts on state transitions; retire persistent ones when resolved."""
-    global STUDENT_LOCATED_SEEN
-    team = (game.leader, game.rescuer, game.medic, *game.defenders, game.scout, game.student)
-    for a in team:
+    """Raise alerts when something starts; retire danger alerts when it ends."""
+    global FUEL_ALERTED
+    you = game.controlled_actor()
+    who = lambda a: 'You' if a is you else ('Commander' if a.role == 'Leader' else actor_label(a).replace('-', ' '))
+    # Badly hurt teammates.
+    for a in (game.leader, game.rescuer, game.medic, *game.defenders, game.scout):
         critical = a.alive and a.hp < .35 * game.max_hp(a)
         if critical and a.name not in CRITICAL_ACTORS:
             CRITICAL_ACTORS.add(a.name)
-            spawn_toast(f'{actor_label(a).upper()} IS CRITICAL', DANGER_TEXT, True, ('critical', a.name), 'hit')
+            spawn_toast(f'{who(a)} {"are" if a is you else "is"} badly hurt', 'critical', True, ('critical', a.name), 'hit')
         elif not critical and a.name in CRITICAL_ACTORS:
             CRITICAL_ACTORS.discard(a.name)
             drop_toast(('critical', a.name))
+    # People being hunted: one message per target, with a live zombie count.
     actors_by_name = {a.name: a for a in game.actors}
+    hunted = {}
     for z in game.zombies:
-        key = ('lockon', z.name)
         target = actors_by_name.get(z.target_name)
-        valid = z.alive and target and target.alive and target.state != 'Rescued'
-        if valid and LAST_TARGETS.get(z.name) != z.target_name:
-            spawn_toast(f'{z.name} → {z.target_name}', DANGER_TEXT, True, key, 'hit')
-        elif not valid:
-            drop_toast(key)
-        LAST_TARGETS[z.name] = z.target_name
-    if game.discovered['Student'] and not STUDENT_LOCATED_SEEN:
-        STUDENT_LOCATED_SEEN = True
-        spawn_toast('STUDENT LOCATED', GREEN, False, ('located',), 'radio')
+        if z.alive and target and target.alive and target.state != 'Rescued':
+            hunted.setdefault(target.name, []).append(z)
+    for name, hunters in hunted.items():
+        target = actors_by_name[name]
+        whom = 'you' if target is you else (name.replace('-', ' ') if target.role == 'Student' else who(target))
+        title = f'{len(hunters)} zombie{"s" if len(hunters) > 1 else ""} hunting {whom}'
+        if name not in HUNTED_ALERTED:
+            HUNTED_ALERTED.add(name)
+            spawn_toast(title, 'danger', True, ('hunted', name), 'hit')
+        elif find_toast(('hunted', name)):
+            find_toast(('hunted', name))['title'] = title
+    for name in list(HUNTED_ALERTED):
+        if name not in hunted:
+            HUNTED_ALERTED.discard(name)
+            drop_toast(('hunted', name))
+    # Good news: students found (merged into one message) and students safe.
+    for student in game.students:
+        if game.discovered[student.name] and student.name not in LOCATED_SEEN:
+            LOCATED_SEEN.add(student.name)
+            toast = find_toast(('located',))
+            if toast:
+                toast['names'].append(student.name)
+                toast['title'] = located_title(toast['names'])
+                toast['born'] = pygame.time.get_ticks()
+            else:
+                spawn_toast(located_title([student.name]), 'good', False, ('located',), 'radio')
+                TOASTS[0]['names'] = [student.name]
+        if student.state == 'Rescued' and student.name not in SAFE_SEEN:
+            SAFE_SEEN.add(student.name)
+            spawn_toast(f'{student.name.replace("-", " ")} is safe ({game.rescued_count}/{len(game.students)})',
+                        'good', False, ('safe', student.name), 'pickup')
+    # Every student is safe but the mission still needs fuel.
+    short =game.rescued_count == len(game.students) and game.needs_fuel()
+    missing = game.fuel_required - game.fuel
+    title = f'Students safe: {missing} more fuel can{"s" if missing > 1 else ""} needed'
+    if short and not FUEL_ALERTED:
+        FUEL_ALERTED = True
+        spawn_toast(title, 'fuel', True, ('fuel_needed',), 'hit')
+    elif short and find_toast(('fuel_needed',)):
+        find_toast(('fuel_needed',))['title'] = title
+    elif not short and FUEL_ALERTED:
+        FUEL_ALERTED = False
+        drop_toast(('fuel_needed',))
+    # Supplies picked up.
     for i, pickup in enumerate(game.pickups):
         if pickup.collected and i not in SEEN_PICKUPS:
             SEEN_PICKUPS.add(i)
-            label = {'medkit': 'MEDKIT COLLECTED', 'ammo': 'AMMO COLLECTED', 'fuel': 'FUEL COLLECTED'}[pickup.kind]
-            color = {'medkit': (218, 80, 77), 'ammo': (234, 180, 69), 'fuel': (70, 160, 215)}[pickup.kind]
-            spawn_toast(label, color, False, ('pickup', i), 'pickup')
+            spawn_toast(f'{pickup.kind.capitalize()} collected', pickup.kind, False, ('pickup', i), 'pickup')
 
 
 def draw_toasts():
-    """Toast strip pinned under the map's top edge; transients fade, persistent wait."""
+    """Small one-line messages stacked in the map's top-left corner."""
     now = pygame.time.get_ticks()
     for i, toast in enumerate(list(TOASTS)):
         if i >= 3:
@@ -341,18 +393,21 @@ def draw_toasts():
         if not toast['persist'] and age > 4:
             TOASTS.remove(toast)
             continue
-        alpha = 215
+        alpha = min(1.0, age / .15)                                  # quick fade in
         if not toast['persist'] and age > 3.4:
-            alpha = max(0, int(215 * (4 - age) / .6))
+            alpha = max(0.0, (4 - age) / .6)                           # and fade out
         if alpha <= 0:
             continue
-        box = pygame.Surface((240, 24), pygame.SRCALPHA)
-        pygame.draw.rect(box, (12, 25, 31, alpha), (0, 0, 240, 24), border_radius=6)
-        pygame.draw.rect(box, (*toast['color'], alpha), (0, 0, 4, 24), border_radius=2)
-        rendered = fonts[12].render(toast['text'], True, toast['color'])
-        rendered.set_alpha(alpha)
-        box.blit(rendered, (12, 6))
-        screen.blit(box, (OX + 12, OY + 8 + i * 28))
+        color = ALERT_COLORS[toast['kind']]
+        words = fonts[12].render(fit(toast['title'], 12, ALERT_MAX_W - 28), True, (232, 238, 236))
+        width = words.get_width() + 28
+        pill = pygame.Surface((width, ALERT_H), pygame.SRCALPHA)
+        pygame.draw.rect(pill, (12, 18, 24, 210), (0, 0, width, ALERT_H), border_radius=ALERT_H // 2)
+        dot = 4 if not toast['persist'] else 4 + 1.5 * (0.5 + 0.5 * math.sin(now / 160))   # danger dots pulse
+        pygame.draw.circle(pill, color, (12, ALERT_H // 2), dot)
+        pill.blit(words, (21, (ALERT_H - words.get_height()) // 2))
+        pill.set_alpha(int(255 * alpha))
+        screen.blit(pill, (OX + 8, OY + 8 + i * (ALERT_H + ALERT_GAP)))
 
 
 # ---------------------------------------------------------------------------
@@ -738,9 +793,9 @@ def draw_actor(a):
         text(a.state, x-23, y+36, 12)
 
 
-buttons = [(pygame.Rect(946, 320, 228, 26), 'Rescue', '[E] RESCUE'),
-           (pygame.Rect(946, 352, 111, 26), 'Follow', '[F] FOLLOW'),
-           (pygame.Rect(1063, 352, 111, 26), 'Hold', '[H] HOLD')]
+# Commander orders: three buttons along the bottom of the Mission Control panel.
+buttons = [(pygame.Rect(946 + i * 78, 692, 72, 34), order, key)
+           for i, (order, key) in enumerate((('Rescue', 'E'), ('Follow', 'F'), ('Hold', 'H')))]
 
 
 CAMPUS_FOG = CloudFog()
@@ -776,7 +831,7 @@ def draw_pickup(pickup):
         pygame.draw.rect(screen, (218, 239, 245), (x-6, y-7, 12, 13), border_radius=1)
         pygame.draw.rect(screen, (218, 239, 245), (x-2, y-10, 7, 4), border_radius=1)
         text('F', x-3, y-5, 12, (38, 89, 125))
-    label = {'medkit': 'MEDKIT', 'ammo': 'AMMO x3', 'fuel': 'FUEL CAN'}[pickup.kind]
+    label = {'medkit': 'MEDKIT', 'ammo': f'AMMO +{AMMO_PICKUP}', 'fuel': 'FUEL CAN'}[pickup.kind]
     text(label, x-24, y+14, 12, colors[pickup.kind])
 
 
@@ -888,7 +943,247 @@ def draw_state_overlay():
     text(f"Fuel: {game.fuel}/{game.fuel_required}   Ammo left: {game.ammo}   Time left: {int(game.time)}s", 338, 378, 16, MUTED)
     if campaign_notice:
         text(campaign_notice, 338, 405, 14, GREEN if game.result == 'Mission complete' else (244, 195, 109))
-    text('R  Start next rescue  |  X Reset campaign  |  Esc Quit' if game.result else 'P Resume  |  R Restart  |  Esc Quit', 338, 438, 16)
+    if game.result == 'Mission complete':
+        choices = 'R  Next rescue  |  X  Reset campaign  |  Esc  Main menu'
+    elif game.result:
+        choices = f'R  Retry sector {game.campaign_level}  |  X  Reset campaign  |  Esc  Main menu'
+    else:
+        choices = 'P  Resume  |  R  Restart  |  Esc  Main menu'
+    text(choices, 338, 438, 16)
+
+
+# ---- Mission Control: squad-card panel ---------------------------------------
+# One screen, no tabs: the objective, a danger slot, a card per teammate (face,
+# health, what they are doing in plain words), supplies, the latest radio calls
+# and your own controls. Every section keeps a fixed slot, so nothing jumps.
+PANEL_X, PANEL_Y, PANEL_W, PANEL_H, PANEL_PAD = 932, 94, 256, 640, 14
+CARD_FILL, CARD_EDGE, CARD_SHADOW = (26, 37, 46), (46, 64, 74), (11, 17, 22)
+SECTION_INK, INFO = (100, 120, 126), (96, 172, 230)
+fonts.update({size: pygame.font.SysFont('segoeui', size) for size in (10, 11)})
+bold_fonts = {size: pygame.font.SysFont('segoeui', size, bold=True) for size in (9, 10, 11, 12, 13, 14, 16, 20)}
+PORTRAITS = {role: character_portrait(role, 26) for role in ('Leader', 'Rescuer', 'Medic', 'Defender', 'Scout')}
+# (task pattern, plain words, colour); {0} is filled with the task's target.
+SQUAD_STATUS = ((r'Explore', 'Searching campus', GREEN), (r'Evade', 'Dodging a zombie', AMBER),
+                (r'Report', 'Reporting in', MUTED), (r'Rescue (\S+)', 'Going to {0}', INFO),
+                (r'Escort (\S+)', 'Escorting {0}', GREEN), (r'Await', 'Waiting for intel', MUTED),
+                (r'Follow', 'Following you', MUTED), (r'Hold', 'Holding position', MUTED),
+                (r'Heal (\S+)', 'Healing {0}', GREEN), (r'Stage', 'At the clinic', MUTED),
+                (r'Collect', 'Picking up supplies', INFO), (r'Protect (\S+)', 'Protecting {0}', DANGER_TEXT),
+                (r'Guard', 'Guarding Safe Zone', MUTED), (r'Cover', 'Covering Rescuer', MUTED),
+                (r'Coordinate', 'Coordinating', MUTED), (r'Fetch', 'Fetching fuel', INFO))
+ACTION_HINTS = {'Rescuer': 'Escort a student / pick up', 'Medic': 'Heal a nearby teammate',
+                'Defender': 'Shoot a nearby zombie', 'Scout': 'Scan the area around you'}
+
+
+def display_name(name):
+    """'Defender-1' -> 'Defender 1', 'Leader' -> 'Commander', 'Student-4' -> 'Student 4'."""
+    return name.replace('Leader', 'Commander').replace('-', ' ')
+
+
+def btext(value, x, y, size, color=INK, anchor='topleft'):
+    rendered = bold_fonts[size].render(value, True, color)
+    bounds = rendered.get_rect(**{anchor: (x, y)})
+    screen.blit(rendered, bounds)
+    return bounds
+
+
+def fit(value, size, width, bold=False):
+    """Shorten text with an ellipsis until it fits the width."""
+    face = bold_fonts[size] if bold else fonts[size]
+    if face.size(value)[0] <= width:
+        return value
+    while value and face.size(value + '…')[0] > width:
+        value = value[:-1]
+    return value + '…'
+
+
+def panel_label(value, x, y):
+    btext(' '.join(value), x, y, 9, SECTION_INK)  # letter-spaced section heading
+
+
+def panel_card(bounds, fill=CARD_FILL, edge=CARD_EDGE, radius=8):
+    bounds = pygame.Rect(bounds)
+    rect(CARD_SHADOW, bounds.move(0, 2), radius)
+    rect(fill, bounds, radius)
+    rect(edge, bounds, radius, 1)
+
+
+def health_color(fraction):
+    return DANGER if fraction < .4 else (AMBER if fraction < .7 else GREEN)
+
+
+def squad_status(a):
+    """What a teammate is doing, in plain words, with a colour for its mood."""
+    if a is game.controlled_actor():
+        return 'You', AMBER
+    if not a.alive:
+        return 'Down', DANGER_TEXT
+    for pattern, words, color in SQUAD_STATUS:
+        match = re.match(pattern, a.task)
+        if match:
+            return words.format(*(display_name(g) for g in match.groups())), color
+    return a.task, MUTED
+
+
+def draw_portrait(a, cx, cy):
+    face = PORTRAITS[a.role]
+    if not a.alive:
+        face = face.copy()
+        faded = pygame.transform.grayscale(face)
+        faded.set_alpha(210)
+        face.blit(faded, (0, 0))
+    screen.blit(face, face.get_rect(center=(cx, cy)))
+    fraction = max(0, a.hp) / game.max_hp(a)
+    ring = pygame.Rect(0, 0, 33, 33)
+    ring.center = (cx, cy)
+    pygame.draw.circle(screen, (40, 52, 58), (cx, cy), 16, 2)
+    if fraction > 0:
+        pygame.draw.arc(screen, health_color(fraction), ring, math.pi / 2, math.pi / 2 + math.tau * fraction, 3)
+
+
+def draw_student_pip(student, cx, cy, radius=8):
+    if student.state == 'Rescued':
+        fill, edge, mark = (52, 116, 90), GREEN, None
+    elif student.state == 'Following':
+        fill, edge, mark = (108, 78, 40), AMBER, '›'
+    elif game.discovered[student.name]:
+        fill, edge, mark = (70, 76, 82), INK, '!'
+    else:
+        fill, edge, mark = (34, 44, 50), SECTION_INK, '?'
+    pygame.draw.circle(screen, fill, (cx, cy), radius)
+    pygame.draw.circle(screen, edge, (cx, cy), radius, 2)
+    if mark:
+        btext(mark, cx, cy, 11, edge, 'center')
+    else:  # a drawn check mark: rescued
+        pygame.draw.lines(screen, edge, False, [(cx - 4, cy), (cx - 1, cy + 3), (cx + 4, cy - 3)], 2)
+
+
+def draw_supply_chip(kind, value, x, y, width):
+    panel_card((x, y, width, 26), (24, 34, 42), (44, 60, 70), 13)
+    cx, cy = x + 14, y + 13
+    if kind == 'medkit':
+        rect((222, 84, 78), (cx - 6, cy - 5, 12, 10), 2)
+        rect((250, 240, 230), (cx - 1, cy - 3, 2, 6))
+        rect((250, 240, 230), (cx - 3, cy - 1, 6, 2))
+    elif kind == 'ammo':
+        for dx in (-4, 0, 4):
+            rect((234, 180, 69), (cx + dx - 1, cy - 5, 3, 10), 1)
+    else:
+        rect((80, 166, 220), (cx - 4, cy - 5, 9, 11), 2)
+        rect((80, 166, 220), (cx - 1, cy - 7, 5, 3), 1)
+    btext(str(value), x + 27, y + 5, 12)
+
+
+def radio_calls(count):
+    """The latest radio messages as (sender, message), newest first."""
+    calls = []
+    for message in reversed(game.logs):
+        match = re.match(r'([A-Za-z]+(?:-\d)?): (.*?)(?: \[score \d+\])?$', message)
+        sender, words = (match.group(1), match.group(2)) if match else ('Mission', message)
+        calls.append((sender, words[:1].upper() + words[1:]))
+        if len(calls) == count:
+            break
+    return calls
+
+
+def draw_squad_panel():
+    x0, y0, inner = PANEL_X + PANEL_PAD, PANEL_Y, PANEL_W - 2 * PANEL_PAD
+    rect((15, 22, 28), (PANEL_X, PANEL_Y, PANEL_W, PANEL_H), 10)
+    rect(PANEL_EDGE, (PANEL_X, PANEL_Y, PANEL_W, PANEL_H), 10, 1)
+
+    # Header: sector, mission and the clock.
+    btext(f'SECTOR {game.campaign_level}', x0, y0 + 14, 10, AMBER)
+    btext(fit(game.mission['title'], 14, 136, True), x0, y0 + 29, 14)
+    clock = pygame.Rect(PANEL_X + PANEL_W - PANEL_PAD - 80, y0 + 13, 80, 38)
+    panel_card(clock, (24, 34, 42), (54, 72, 82))
+    btext(f'{int(game.time) // 60:02}:{int(game.time) % 60:02}', clock.centerx, clock.centery, 20,
+          DANGER_TEXT if game.time < 30 else AMBER, 'center')
+
+    # Objective: one pip per student.
+    panel_label('OBJECTIVE', x0, y0 + 66)
+    panel_card((x0, y0 + 82, inner, 66))
+    btext('Rescue every student', x0 + 12, y0 + 91, 13)
+    btext(f'{game.rescued_count}/{len(game.students)} safe', x0 + inner - 12, y0 + 91, 13, GREEN, 'topright')
+    for i, student in enumerate(game.students):
+        draw_student_pip(student, x0 + 22 + i * 26, y0 + 128)
+    fuel_done = not game.needs_fuel()
+    fuel_color = GREEN if fuel_done else (80, 166, 220)
+    fuel_label = btext(f'Fuel {game.fuel}/{game.fuel_required}', x0 + inner - 12, y0 + 121, 11, fuel_color, 'topright')
+    can = pygame.Rect(fuel_label.x - 14, fuel_label.y + 2, 8, 10)
+    rect(fuel_color, can, 2)
+    rect(fuel_color, (can.x + 3, can.y - 2, 4, 3), 1)
+
+    # Danger slot: always the same size, calm when nobody is being hunted.
+    hunters = [z for z in game.zombies if z.alive and z.target_name]
+    slot = pygame.Rect(x0, y0 + 160, inner, 44)
+    if hunters:
+        panel_card(slot, (62, 26, 28), (150, 56, 52))
+        pygame.draw.polygon(screen, DANGER, [(slot.x + 21, slot.y + 11), (slot.x + 32, slot.y + 31), (slot.x + 10, slot.y + 31)])
+        btext('!', slot.x + 21, slot.y + 24, 11, (40, 10, 10), 'center')
+        btext(f'{len(hunters)} zombie{"s" if len(hunters) > 1 else ""} hunting', slot.x + 42, slot.y + 6, 13, (255, 196, 188))
+        targets = ', '.join(sorted({display_name(z.target_name) for z in hunters}))
+        text(fit('Target: ' + targets, 12, inner - 52), slot.x + 42, slot.y + 23, 12, DANGER_TEXT)
+    else:
+        panel_card(slot, (22, 34, 34), (44, 70, 64))
+        pygame.draw.circle(screen, (44, 96, 76), (slot.x + 21, slot.centery), 10)
+        pygame.draw.lines(screen, GREEN, False, [(slot.x + 16, slot.centery), (slot.x + 20, slot.centery + 4), (slot.x + 26, slot.centery - 4)], 2)
+        text('No zombie is hunting your team', slot.x + 42, slot.centery - 9, 12, MUTED)
+
+    # Squad: a card per teammate, two columns.
+    panel_label('YOUR SQUAD', x0, y0 + 216)
+    card_w, card_h, gap = (inner - 10) // 2, 62, 10
+    for i, a in enumerate((game.leader, game.rescuer, game.medic, *game.defenders, game.scout)):
+        cx, cy = x0 + (i % 2) * (card_w + gap), y0 + 236 + (i // 2) * (card_h + gap)
+        you = a is game.controlled_actor()
+        hurt = a.alive and a.hp < .4 * game.max_hp(a)
+        if you:
+            panel_card((cx, cy, card_w, card_h), (34, 44, 38), AMBER)
+        elif hurt or not a.alive:
+            panel_card((cx, cy, card_w, card_h), (52, 28, 30) if a.alive else (30, 30, 32), (150, 56, 52) if a.alive else (70, 70, 74))
+        else:
+            panel_card((cx, cy, card_w, card_h))
+        draw_portrait(a, cx + 19, cy + 20)
+        name = 'Commander' if a.role == 'Leader' else actor_label(a)
+        btext(fit(name, 11, card_w - 41, True), cx + 38, cy + 13, 11, ROLE_COLORS[a.role])
+        words, color = squad_status(a)
+        text(fit(words, 11, card_w - 18), cx + 10, cy + 37, 11, color)
+        fraction = max(0, a.hp) / game.max_hp(a)
+        rect((40, 52, 58), (cx + 10, cy + card_h - 10, card_w - 20, 4), 2)
+        if fraction > 0:
+            rect(health_color(fraction), (cx + 10, cy + card_h - 10, max(4, int((card_w - 20) * fraction)), 4), 2)
+        if you:
+            rect(AMBER, (cx + card_w - 36, cy - 7, 32, 15), 7)
+            btext('YOU', cx + card_w - 20, cy, 9, (44, 32, 12), 'center')
+
+    # Supplies.
+    panel_label('SUPPLIES', x0, y0 + 452)
+    draw_supply_chip('medkit', game.medkits, x0, y0 + 468, 66)
+    draw_supply_chip('ammo', game.ammo, x0 + 74, y0 + 468, 66)
+    draw_supply_chip('fuel', f'{game.fuel}/{game.fuel_required}', x0 + 148, y0 + 468, inner - 148)
+
+    # Radio: the two latest calls, who on one line and what on the next.
+    panel_label('RADIO', x0, y0 + 508)
+    for i, (sender, words) in enumerate(radio_calls(2)):
+        y = y0 + 526 + i * 34
+        role = 'Leader' if sender in ('Leader', 'Commander') else ('Defender' if sender.startswith('Defender') else sender)
+        color = ROLE_COLORS.get(role, MUTED)
+        pygame.draw.circle(screen, color, (x0 + 4, y + 7), 3)
+        btext(display_name(sender), x0 + 13, y, 11, color)
+        text(fit(words, 11, inner - 13), x0 + 13, y + 14, 11, MUTED)
+
+    # Your controls: Commander orders, or your role's action key.
+    if player_role == 'Commander':
+        for bounds, order, key in buttons:
+            active = game.order == order
+            panel_card(bounds, (46, 92, 78) if active else (24, 34, 42), GREEN if active else (52, 72, 80), 7)
+            btext(order, bounds.centerx, bounds.y + 11, 12, INK if active else MUTED, 'center')
+            btext(key, bounds.centerx, bounds.y + 26, 9, GREEN if active else SECTION_INK, 'center')
+    else:
+        hint = pygame.Rect(x0, y0 + 598, inner, 34)
+        panel_card(hint, (28, 42, 38), (66, 112, 96))
+        rect((66, 112, 96), (hint.x + 9, hint.y + 6, 22, 22), 5)
+        btext('E', hint.x + 20, hint.centery, 12, INK, 'center')
+        text(ACTION_HINTS.get(player_role, ''), hint.x + 40, hint.centery - 9, 12, INK)
 
 
 def draw():
@@ -911,117 +1206,10 @@ def draw():
     text('MUTED [M]' if audio_muted else 'SOUND ON [M]', 1061, 53, 12, INK)
     draw_world()
     update_toasts()
-    # ---- Mission Control side panel: pinned header + threat, tabbed body ----
-    rect(PANEL, (932, 94, 256, 640), 8)
-    rect(PANEL_EDGE, (932, 94, 256, 640), 8, 1)
-    rect((29, 54, 58), (932, 94, 256, 40), 8)
-    pygame.draw.circle(screen, GREEN if not game.result else AMBER, (950, 114), 4)
-    text('MISSION CONTROL', 962, 104, 18, (220, 235, 230))
-    draw_divider(135)
-    # Pinned: mission identity and the fight's core numbers.
-    text(f"SECTOR {game.campaign_level} / 3", 946, 144, 12, AMBER)
-    clip_text(game.mission['title'].upper(), 946, 160, 14, GREEN, 228)
-    draw_icon_person(950, 188)
-    text(str(len(game.students)), 960, 182, 12)
-    draw_icon_skull(994, 188)
-    text(str(len(game.zombies)), 1004, 182, 12)
-    draw_icon_clock(1040, 188)
-    text(f'{int(game.time)}s', 1050, 182, 12, AMBER)
-    intel = 'STUDENT LOCATED' if game.discovered['Student'] else 'SCOUT SEARCHING FOR STUDENT'
-    clip_text(intel, 946, 202, 12, GREEN if game.discovered['Student'] else AMBER_TEXT, 228)
-    draw_divider(218)
-    # Pinned: ongoing pursuit state (toasts announce the event; this is the state).
-    active_targets = [f'{z.name} → {z.target_name}' for z in game.zombies if z.target_name]
-    if active_targets:
-        rect((60, 25, 25), (940, 224, 240, 30), 4)
-        draw_warning_icon(954, 239)
-        text('THREAT', 968, 228, 12, DANGER_TEXT)
-        clip_text(', '.join(active_targets), 946, 242, 12, DANGER_TEXT, 224)
-    else:
-        draw_warning_icon(954, 239, (120, 140, 142))
-        text('THREAT', 968, 228, 12, MUTED)
-        text('No active pursuit', 946, 242, 12, MUTED)
-    draw_divider(260)
-    # Tab strip: STATUS | TACTICS | LOG.
-    tab_labels = (('status', 'STATUS'), ('tactics', 'TACTICS'), ('log', 'LOG'))
-    for index, (tab_key, tab_label) in enumerate(tab_labels):
-        tab_bounds = pygame.Rect(940 + index * 79, 266, 76, 26)
-        PANEL_TABS[tab_key] = tab_bounds
-        current = active_panel_tab == tab_key
-        rect((55, 105, 92) if current else (30, 48, 56), tab_bounds, 5)
-        rect(GREEN if current else (52, 75, 80), tab_bounds, 5, 1)
-        rendered = fonts[12].render(tab_label, True, INK if current else MUTED)
-        screen.blit(rendered, rendered.get_rect(center=tab_bounds.center))
-    draw_divider(298)
-    if active_panel_tab == 'status':
-        text('TEAM STATUS', 946, 308, 12, MUTED)
-        for i, a in enumerate((game.leader, game.rescuer, game.medic, *game.defenders, game.scout, game.student)):
-            y = 328 + i * 28
-            top = game.max_hp(a)
-            low = a.hp < .35 * top
-            pygame.draw.circle(screen, ROLE_COLORS[a.role], (952, y + 9), 4)
-            clip_text(actor_label(a), 962, y + 2, 12, INK, 66)
-            rect((46, 60, 63), (1036, y + 4, 120, 10), 5)
-            rect(DANGER if low else GREEN, (1036, y + 4, max(6, int(120 * a.hp / top)), 10), 5)
-            if low:  # a breathing outline makes critical teammates unmissable
-                glow = pygame.Surface((126, 16), pygame.SRCALPHA)
-                pygame.draw.rect(glow, (*DANGER, int(70 + 60 * math.sin(t * 6))), (0, 0, 126, 16), width=2, border_radius=8)
-                screen.blit(glow, (1033, y + 1))
-    elif active_panel_tab == 'tactics':
-        text('YOUR CONTROLS: '+player_role.upper() if player_role != 'Commander' else 'COMMAND PANEL', 946, 308, 12, AMBER)
-        if player_role == 'Commander':
-            for bounds, order, label in buttons:
-                active = game.order == order
-                rect((54, 100, 90) if active else (31, 46, 55), bounds, 5)
-                rect(GREEN if active else (52, 75, 80), bounds, 5, 1)
-                text(label, bounds.x + 9, bounds.y + 6, 12, INK if active else MUTED)
-        else:
-            action_help = {
-                'Rescuer': '[E] Start escort / collect nearby item',
-                'Medic': '[E] Treat nearby teammate / collect item',
-                'Defender': '[E] Engage zombie / collect ammo',
-                'Scout': '[E] Scan nearby sector / collect item',
-            }[player_role]
-            rect((24, 38, 46), (946, 320, 228, 58), 5)
-            rect((52, 75, 80), (946, 320, 228, 58), 5, 1)
-            text(action_help, 956, 330, 12, INK)
-            text('WASD move  |  Shift run', 956, 350, 12, MUTED)
-        draw_divider(394)
-        text('AI DECISIONS', 946, 404, 12, MUTED)
-        for i, a in enumerate((game.scout, game.medic, *game.defenders)):
-            y = 424 + i * 18
-            task = 'You are in control' if a is game.controlled_actor() else a.task
-            controlled = a is game.controlled_actor()
-            clip_text(f'{actor_label(a)}: {task}', 946, y, 12, AMBER if controlled else MUTED, 228)
-        draw_divider(500)
-        text('RESOURCES', 946, 510, 12, MUTED)
-        draw_icon_medkit(954, 532)
-        text('Medkits', 966, 526, 12)
-        text(str(game.medkits), 1174 - fonts[12].size(str(game.medkits))[0], 526, 12)
-        draw_icon_ammo(954, 558)
-        text('Ammo', 966, 552, 12)
-        text(str(game.ammo), 1174 - fonts[12].size(str(game.ammo))[0], 552, 12)
-        draw_icon_fuel(954, 584)
-        text('Fuel secured', 966, 578, 12)
-        fuel_text = f'{game.fuel}/{game.fuel_required}'
-        text(fuel_text, 1174 - fonts[12].size(fuel_text)[0], 578, 12, (70, 160, 215))
-    else:
-        y, first_line = 310, True
-        rect((74, 129, 117), (940, 310, 2, min(30, len(wrap_line(game.logs[-1], 34)[:2]) * 15)))
-        for message in reversed(game.logs):
-            for line in wrap_line(message, 34)[:2]:
-                if y > 718:
-                    break
-                text(('› ' if first_line else '  ')+line, 948, y, 12,
-                     MUTED if first_line else (120, 140, 142))
-                first_line = False
-                y += 15
-            y += 8
-            if y > 718:
-                break
+    draw_squad_panel()
     draw_toasts()
-    controls = ('WASD Move  |  Shift Run  |  Space Strike  |  E Rescue/Command  |  Alt Names  |  F4 Full Map  |  F5-F7 Panel  |  F11 Window  |  P Pause  |  R Restart'
-                if player_role == 'Commander' else 'WASD Move  |  Shift Run  |  E Context Action  |  Alt Names  |  F4 Full Map  |  F5-F7 Panel  |  F11 Window  |  P Pause  |  R Restart')
+    controls = ('WASD Move  |  Shift Run  |  Space Strike  |  E Rescue / Pick up  |  Alt Names  |  F4 Full Map  |  F11 Window  |  P / Esc Pause  |  R Restart'
+                if player_role == 'Commander' else 'WASD Move  |  Shift Run  |  E Context Action  |  Alt Names  |  F4 Full Map  |  F11 Window  |  P / Esc Pause  |  R Restart')
     text(controls, 22, 742, 12, MUTED)
     if game.shove_cooldown > .4:
         pygame.draw.circle(screen, (221, 233, 202), (int(OX+game.leader.x), int(OY+game.leader.y)), 38, 2)
@@ -1145,7 +1333,13 @@ while running:
                     pygame.display.toggle_fullscreen()
             elif event.key == pygame.K_ESCAPE:
                 if screen_state == 'game':
-                    running = False
+                    # First Esc pauses; Esc on the pause or result screen opens the main menu.
+                    if paused or game.result:
+                        screen_state, paused = 'menu', False
+                    else:
+                        paused = True
+                elif screen_state == 'menu':
+                    running = False          # the main menu's QUIT [ESC]
                 else:
                     screen_state = 'menu'
             elif screen_state == 'menu' and event.key == pygame.K_RETURN:
@@ -1176,18 +1370,15 @@ while running:
                 debug = not debug
             elif event.key == pygame.K_F4:
                 full_map = not full_map
-            elif event.key == pygame.K_F5:
-                active_panel_tab = 'status'
-            elif event.key == pygame.K_F6:
-                active_panel_tab = 'tactics'
-            elif event.key == pygame.K_F7:
-                active_panel_tab = 'log'
             elif event.key == pygame.K_TAB:
                 selected = not selected
             elif not paused:
                 if event.key in (pygame.K_SPACE, pygame.K_e):
                     if player_role == 'Commander':
-                        game.shove() if event.key == pygame.K_SPACE else game.command('Rescue')
+                        if event.key == pygame.K_SPACE:
+                            game.shove()
+                        elif not game.collect_nearby(game.leader):
+                            game.command('Rescue')
                     elif event.key == pygame.K_e:
                         game.player_action()
                 elif player_role == 'Commander' and selected and event.key in (pygame.K_f, pygame.K_h):
@@ -1210,14 +1401,10 @@ while running:
                 if mute_button.collidepoint(event.pos):
                     audio_muted = not audio_muted
                     continue
-                for tab_key, tab_bounds in PANEL_TABS.items():
-                    if tab_bounds.collidepoint(event.pos):
-                        active_panel_tab = tab_key
-                        break
                 if math.dist((mx-OX, my-OY), game.rescuer.pos) < 28:
                     selected = True
                 for bounds, order, _ in buttons:
-                    if player_role == 'Commander' and selected and active_panel_tab == 'tactics' and bounds.collidepoint(event.pos):
+                    if player_role == 'Commander' and selected and bounds.collidepoint(event.pos):
                         game.command(order)
     keys = pygame.key.get_pressed()
     if screen_state == 'game' and not paused:

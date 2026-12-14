@@ -4,7 +4,7 @@ from unittest import mock
 import pygame
 from adaptive import train
 from fog import ALL_CELLS, BUILDING_FOOTPRINTS, CloudFog, FogField, visual_clear_cells
-from sprites import GAME_HEIGHT, DEFAULT_HEIGHT, ROLES, build_character_sprites
+from sprites import GAME_HEIGHT, DEFAULT_HEIGHT, ROLES, build_character_sprites, character_portrait
 from world import (Game, WALLS, SAFE, ROWS, COLS, TILE, LANDMARKS, ZOMBIE_PATROL, SCOUT_EVADE_RANGE,
                    SAFE_KEEP_OUT, SAFE_EXIT, SAFE_GATE, BUILDINGS, center, cell, in_safe_zone, pathfind, safe_gap, walkable)
 
@@ -134,6 +134,56 @@ class MissionTests(unittest.TestCase):
         self.assertFalse(game.named_on_map(game.scout))
         game.zombie.target_name = game.scout.name
         self.assertTrue(game.named_on_map(game.scout))  # hunted
+
+    def test_mission_is_not_won_until_the_fuel_is_secured(self):
+        game = Game(seed=7)
+        self.assertGreaterEqual(game.fuel_required, 1)
+        for student in game.students:
+            student.state = 'Rescued'
+        game.update(1 / 60)
+        self.assertIsNone(game.result)                               # every student safe, no fuel yet
+        self.assertTrue(any('fuel' in line for line in game.logs))   # the team is told what is missing
+        game.fuel = game.fuel_required
+        game.update(1 / 60)
+        self.assertEqual(game.result, 'Mission complete')
+
+    def test_scout_fetches_spotted_fuel_once_every_student_is_found(self):
+        game = Game(seed=7)
+        for zombie in game.zombies:
+            zombie.hp = 0
+        for student in game.students:
+            game.discovered[student.name] = True
+        can = next(p for p in game.pickups if p.kind == 'fuel')
+        can.discovered = True
+        game.command('Hold')
+        for _ in range(60 * 40):
+            game.update(1 / 60)
+            if can.collected:
+                break
+        self.assertTrue(can.collected)
+        self.assertGreaterEqual(game.fuel, 1)  # it may grab another can it spots on the way
+
+    def test_a_defender_fetches_fuel_when_you_play_the_scout(self):
+        game = Game(seed=7, player_role='Scout')
+        for zombie in game.zombies:
+            zombie.hp = 0
+        self.assertIs(game.fuel_runner(), game.defender2)
+        can = next(p for p in game.pickups if p.kind == 'fuel')
+        can.discovered = True
+        for _ in range(60 * 40):
+            game.update(1 / 60)
+            if can.collected:
+                break
+        self.assertTrue(can.collected)
+
+    def test_commander_picks_up_an_item_within_reach(self):
+        game = Game(seed=7)
+        item = game.pickups[0]
+        item.discovered = True
+        game.leader.x, game.leader.y = item.x + 20, item.y
+        self.assertTrue(game.collect_nearby(game.leader))
+        self.assertTrue(item.collected)
+        self.assertFalse(game.collect_nearby(game.leader))           # nothing else in reach
 
     def test_zombie_cannot_walk_into_the_safe_zone(self):
         game = Game(seed=7)
@@ -624,6 +674,13 @@ class SpriteTests(unittest.TestCase):
             standing, left_step, right_step = (pygame.image.tobytes(f, 'RGBA') for f in sides['right'])
             self.assertNotEqual(standing, left_step, role)
             self.assertNotEqual(left_step, right_step, role)
+
+    def test_squad_portraits_are_round_faces(self):
+        for role in ('Leader', 'Rescuer', 'Medic', 'Defender', 'Scout'):
+            face = character_portrait(role, 26)
+            self.assertEqual(face.get_size(), (26, 26))
+            self.assertEqual(face.get_at((0, 0)).a, 0, role)       # outside the circle is clear
+            self.assertGreater(face.get_at((13, 13)).a, 200, role)  # the face itself is solid
 
     def test_left_facing_frames_mirror_the_right_facing_ones(self):
         for role, sides in self.sprites.items():

@@ -59,6 +59,7 @@ SCOUT_EVADE_TIME=1.2    # s: longest a single sidestep lasts
 SCOUT_RETRY_TIME=5.0    # s: met the same zombie again this soon, the Scout runs past it
 # Readability: a neutralized zombie's body fades away over ZOMBIE_FADE_TIME.
 ZOMBIE_FADE_TIME=2.0
+AMMO_PICKUP=6           # rounds an ammo pickup adds
 def center(c): return ((c[0]+.5)*TILE,(c[1]+.5)*TILE)
 def cell(p): return (int(p[0]//TILE),int(p[1]//TILE))
 def in_safe_zone(p):
@@ -119,9 +120,9 @@ class Game:
         # Defender-1 and Defender-2 stays an AI partner; otherwise both are AI.
         self.defender2=Actor(*center((7,18)),'Defender','Defender-2'); self.defenders=[self.defender,self.defender2]
         missions=(
-            {'title':'Campus Evacuation','students':4,'zombies':3,'time':300,'fuel':1,'objective':'Locate and evacuate every stranded student.'},
+            {'title':'Campus Evacuation','students':4,'zombies':3,'time':300,'fuel':1,'objective':'Evacuate every stranded student and secure generator fuel.'},
             {'title':'Emergency Power','students':4,'zombies':3,'time':270,'fuel':2,'objective':'Restore generator fuel, then evacuate every student.'},
-            {'title':'Mass Rescue','students':5,'zombies':4,'time':330,'fuel':1,'objective':'Evacuate all students before the outbreak spreads.'},
+            {'title':'Mass Rescue','students':5,'zombies':4,'time':330,'fuel':1,'objective':'Evacuate all students and secure fuel before the outbreak spreads.'},
         )
         base_mission=self.random.choice(missions)
         sector_pressure=self.campaign_level-1
@@ -181,15 +182,34 @@ class Game:
         # the Scout last backed away from each zombie.
         self.scout_threat=None; self.scout_escape=None; self.scout_evaded={}
         self.down_at={}  # zombie name -> mission time it was neutralized (its body then fades)
+        self.fuel_reminded=False  # radioed once when every student is safe but fuel is short
     @property
     def rescued_count(self): return sum(s.state=='Rescued' for s in self.students)
     def log(self,msg): self.logs=(self.logs+[msg])[-8:]  # room for every agent's first-frame report
     def collect(self,pickup,collector):
         pickup.collected=True; pickup.pulse=.45
         if pickup.kind=='medkit': self.medkits+=1
-        elif pickup.kind=='ammo': self.ammo+=6
+        elif pickup.kind=='ammo': self.ammo+=AMMO_PICKUP
         else: self.fuel+=1
         self.log(f'{collector.role}: collected {pickup.kind}.')
+    def collect_nearby(self,a):
+        """Pick up a known item within reach of a character; return whether one was picked up."""
+        pickup=min((p for p in self.pickups if p.discovered and not p.collected and math.dist(a.pos,p.pos)<38), key=lambda p:math.dist(a.pos,p.pos), default=None)
+        if pickup: self.collect(pickup,a)
+        return pickup is not None
+    # Fuel: every mission needs fuel_required cans before it can be won.
+    def needs_fuel(self): return self.fuel<self.fuel_required
+    def known_fuel(self): return [p for p in self.pickups if p.kind=='fuel' and p.discovered and not p.collected]
+    def fuel_runner(self):
+        """The AI teammate who fetches fuel: the Scout, or a Defender when you play the Scout."""
+        player=self.controlled_actor()
+        return next((a for a in (self.scout,self.defender2,self.defender) if a.alive and a is not player),None)
+    def fetch_fuel(self,a,dt,speed,avoid=None):
+        """Walk to the nearest known fuel can and pick it up."""
+        can=min(self.known_fuel(),key=lambda p:math.dist(a.pos,p.pos))
+        self.assign(a,f'Fetch {can.name}',self.task_score(70,50,math.dist(a.pos,can.pos)),f'fetching fuel from {can.name}')
+        self.navigate(a,can.pos,speed,dt,10,avoid)
+        if math.dist(a.pos,can.pos)<20: self.collect(can,a)
     def save_stats(self):
         record={**self.stats,'outcome':self.result,'time_remaining':round(self.time,1),'fuel':self.fuel,'ammo':self.ammo,'mission':self.mission['title'],'sector':self.campaign_level,'students_required':len(self.students),'zombies_deployed':len(self.zombies),'fuel_required':self.fuel_required}
         path=Path(__file__).parent/'logs'/'mission_history.json'; path.parent.mkdir(exist_ok=True)
@@ -208,9 +228,7 @@ class Game:
         """Context action for the selected player role, activated with E."""
         a=self.controlled_actor()
         if not a.alive or self.result:return
-        pickup=min((p for p in self.pickups if p.discovered and not p.collected and math.dist(a.pos,p.pos)<38), key=lambda p:math.dist(a.pos,p.pos), default=None)
-        if pickup:
-            self.collect(pickup,a); return
+        if self.collect_nearby(a):return
         if self.player_role=='Rescuer':
             if self.escort_student:
                 if self.evacuate_escort_if_safe(): return
@@ -343,9 +361,15 @@ class Game:
                 # It already backed off from this zombie and there is no way
                 # round it, so it sprints past instead of being pinned in place.
                 speed=124
+        # Fuel run: once its search has found every student (or the sweep is
+        # done), the Scout collects the fuel cans it has spotted.
+        search_done=remaining_fog==0 or all(self.discovered[s.name] for s in self.students)
+        fuel_run=self.fuel_runner() is a and self.needs_fuel() and self.known_fuel() and search_done
         if evading:
             self.assign(a,f'Evade {threat.name}',self.task_score(80,50,math.dist(a.pos,threat.pos)),f'sidestepping {threat.name}; sweep continues')
             self.navigate(a,self.scout_escape,124,dt,6,danger)
+        elif fuel_run:
+            self.fetch_fuel(a,dt,max(speed,104),danger)
         elif remaining_fog == 0:
             # All planned sectors are clear. A fixed patrol target would now be
             # arbitrary and causes route switching, so the Scout rejoins the team.
@@ -453,6 +477,9 @@ class Game:
                 if not d.cooldown and self.ammo:z.hp=max(0,z.hp-14);self.ammo-=1;z.flash=.25;d.cooldown=.58;self.stats['zombies_neutralized']+=int(not z.alive);self.log(f'{d.name}: {z.name} neutralized.' if not z.alive else f'{d.name}: engaging {z.name}.')
             return
         self.defender_targets.pop(d.name,None)
+        if self.fuel_runner() is d and self.needs_fuel() and self.known_fuel():
+            self.fetch_fuel(d,dt,104)
+            return
         zombies_at_large=any(z.alive for z in self.zombies)
         if d is self.defender2 and zombies_at_large and self.rescuer.alive and not in_safe_zone(self.rescuer.pos):
             # While a zombie is still at large but out of sight, the second
@@ -549,5 +576,9 @@ class Game:
         if any(not s.alive for s in self.students):self.result='Student lost'
         elif not self.leader.alive or not self.rescuer.alive:self.result='Rescue team lost'
         elif self.time<=0:self.result='Time expired'
-        elif self.rescued_count==len(self.students):self.result='Mission complete';self.log('All students evacuated. Campus rescue successful!')
+        elif self.rescued_count==len(self.students) and not self.needs_fuel():self.result='Mission complete';self.log('All students evacuated. Campus rescue successful!')
+        elif self.rescued_count==len(self.students) and not self.fuel_reminded:
+            self.fuel_reminded=True
+            missing=self.fuel_required-self.fuel
+            self.log(f'Mission: all students are safe. {missing} more fuel can{"s" if missing>1 else ""} needed to finish.')
         if self.result:self.save_stats()

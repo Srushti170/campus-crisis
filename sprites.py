@@ -238,6 +238,22 @@ def character_frames(role, height=None):
     return [pygame.transform.smoothscale(frame.subsurface(bounds), (width, height)) for frame in frames]
 
 
+PORTRAIT_CROP = pygame.Rect(14 * UNIT, 0, 20 * UNIT, 20 * UNIT)   # head and shoulders on the design canvas
+
+
+def character_portrait(role, size):
+    """A round head-and-shoulders portrait of a role, for the squad panel."""
+    head = pygame.transform.smoothscale(draw_figure(role).subsurface(PORTRAIT_CROP), (size, size))
+    portrait = pygame.Surface((size, size), pygame.SRCALPHA)
+    backing = ROLE_ACCENT.get(role, PALETTE[role][1])
+    pygame.draw.circle(portrait, darker(backing, .4), (size // 2, size // 2), size // 2)
+    portrait.blit(head, (0, 0))
+    mask = pygame.Surface((size, size), pygame.SRCALPHA)
+    pygame.draw.circle(mask, (255, 255, 255, 255), (size // 2, size // 2), size // 2)
+    portrait.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+    return portrait
+
+
 def build_character_sprites():
     """Every role's frames, facing right and mirrored to face left."""
     sprites = {}

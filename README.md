@@ -31,7 +31,7 @@ py -m venv .venv
 | Shift + WASD | Run (increases zombie detection distance) |
 | Space | Strike a nearby zombie; three hits defeat it |
 | Click gold Rescuer / Tab | Select / toggle teammate selection |
-| E | Send selected Rescuer to the student, then escort home |
+| E | Pick up a nearby item; otherwise send the selected Rescuer to the student |
 | F | Selected Rescuer follows Commander |
 | H | Selected Rescuer holds position |
 | P | Pause / resume |
@@ -39,7 +39,7 @@ py -m venv .venv
 | Alt (hold) | Show every character's name (normally only yours, students calling for help and zombie targets) |
 | R | Restart |
 | F11 | Switch between fullscreen (the default) and a resizable window |
-| Esc | Quit |
+| Esc | Pause; on the pause or result screen, back to the main menu; on the main menu, quit |
 
 The Rescuer starts selected. Press E to dispatch, then head east along the
 central road to protect them. The purple student waits just east of Science.
